@@ -203,15 +203,30 @@ function normalizeReplayFrame(value: unknown): unknown {
     normalized.params !== null
   ) {
     const params = { ...(normalized.params as Record<string, unknown>) };
-    if (params.approvalPolicy === "never") {
-      delete params.approvalPolicy;
-    }
     if (
       typeof params.sandboxPolicy === "object" &&
       params.sandboxPolicy !== null &&
       (params.sandboxPolicy as Record<string, unknown>).type === "dangerFullAccess"
     ) {
       delete params.sandboxPolicy;
+      // Older full-access recordings used "never" for the same turn.
+      if (
+        stableStringify(params.approvalPolicy) ===
+        stableStringify({
+          granular: {
+            mcp_elicitations: false,
+            request_permissions: false,
+            rules: false,
+            sandbox_approval: false,
+            skill_approval: false,
+          },
+        })
+      ) {
+        delete params.approvalPolicy;
+      }
+    }
+    if (params.approvalPolicy === "never") {
+      delete params.approvalPolicy;
     }
     if (typeof params.collaborationMode === "object" && params.collaborationMode !== null) {
       const collaborationMode = {
