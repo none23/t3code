@@ -1741,6 +1741,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
           readonly kind: "commandExecution" | "fileChange";
           readonly itemId: string;
           readonly decision: string;
+          readonly command?: string;
         }): ReadonlyArray<CodexReplay.CodexAppServerReplayEntry> => [
           {
             type: "emit_inbound",
@@ -1753,7 +1754,9 @@ describe("CodexAdapterV2 post-settle continuation", () => {
                 turnId: input.turnId,
                 itemId: input.itemId,
                 startedAtMs: 1782622441000,
-                ...(input.kind === "commandExecution" ? { command: `cat ${input.itemId}` } : {}),
+                ...(input.kind === "commandExecution"
+                  ? { command: input.command ?? `cat ${input.itemId}` }
+                  : {}),
               },
             },
           },
@@ -1814,6 +1817,14 @@ describe("CodexAdapterV2 post-settle continuation", () => {
             turnEvent("turn/completed", turnIds[0]!),
             ...startTurn(1),
             patchDecision!,
+            ...approval({
+              id: 105,
+              turnId: turnIds[1]!,
+              kind: "commandExecution",
+              itemId: "flagged-command",
+              command: "rm -f ./fixture",
+              decision: "accept",
+            }),
             turnEvent("turn/completed", turnIds[1]!),
             ...startTurn(2),
             ...approval({
@@ -1877,7 +1888,8 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         yield* harness.awaitTerminal(1);
         yield* runTurn(1);
         yield* answer(2, "file-change", "acceptForSession");
-        yield* harness.awaitTerminal(2);
+        yield* harness.until(() => requests().length > 2 || harness.terminalEvents().length === 2);
+        assert.lengthOf(requests(), 2, "the full-access command must run without a user decision");
         yield* runTurn(2);
         yield* answer(3, "command", "accept");
         yield* answer(4, "file-change", "accept");

@@ -5093,6 +5093,21 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 payload,
               );
             }
+            const policy = context.input.runtimePolicy;
+            // Native children can have a narrower profile than their parent's turn input.
+            if (
+              context.subagent === null &&
+              policy.runtimeMode === "full-access" &&
+              policy.approvalPolicy === undefined &&
+              policy.sandboxPolicy === undefined &&
+              (payload.kind === undefined || payload.kind === "command") &&
+              payload.command != null &&
+              payload.networkApprovalContext == null
+            ) {
+              return {
+                decision: "accept",
+              } satisfies CodexSchema.CommandExecutionRequestApprovalResponse;
+            }
             const allowance = sessionAllowance(payload.threadId, context);
             if (allowance.has("command")) {
               return {
