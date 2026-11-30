@@ -27,7 +27,7 @@ import * as ServerSettings from "../serverSettings.ts";
 import * as ProviderHostLive from "./ProviderHostLive.ts";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import type * as AcpSessionRuntime from "@t3tools/provider-acp/server/AcpSessionRuntime";
-import type { ServerProvider } from "@t3tools/contracts";
+import type { ServerProvider, ServerProviderUsageLimits } from "@t3tools/contracts";
 import {
   buildAntigravityModelsFromSession,
   makeAntigravityProvider,
@@ -140,6 +140,8 @@ const makeHarness = Effect.fn("makeAntigravityProviderHarness")(function* (
     readonly enabled?: boolean;
     readonly safe?: boolean;
     readonly rememberedRuntimeModes?: ReadonlyArray<RuntimeMode>;
+    readonly probeUsage?: Effect.Effect<ServerProviderUsageLimits>;
+    readonly clearUsage?: Effect.Effect<void>;
   } = {},
 ) {
   const savedRuntimeModes = yield* Ref.make<ReadonlyArray<ReadonlyArray<RuntimeMode>>>([]);
@@ -167,6 +169,8 @@ const makeHarness = Effect.fn("makeAntigravityProviderHarness")(function* (
         Effect.andThen(Ref.get(safety)),
         Effect.flatten,
       ),
+      ...(options.probeUsage ? { probeUsage: options.probeUsage } : {}),
+      ...(options.clearUsage ? { clearUsage: options.clearUsage } : {}),
     },
   );
   const initialUpdate = yield* Stream.toPull(
@@ -1028,6 +1032,82 @@ it.layer(layerTest)("Antigravity provider snapshots", (it) => {
       expect(snapshot.workspaceSnapshots?.[0]?.cwd).toBe("/workspace-3");
       expect(snapshot.slashCommands).toEqual(expectedCommands);
       expect(yield* Ref.get(harness.probeCalls)).toBe(1);
+    }),
+  );
+
+  it.effect("reads usage limits on refreshUsage and first session, not on health checks", () =>
+    Effect.gen(function* () {
+      const usageCalls = yield* Ref.make(0);
+      const limits: ServerProviderUsageLimits = {
+        checkedAt: "2026-11-30T10:00:00.000Z",
+        windows: [
+          {
+            id: "gemini-5h",
+            label: "Gemini · 5-hour",
+            kind: "session",
+            usedPercent: 25,
+            windowDurationMins: 300,
+          },
+        ],
+      };
+      const harness = yield* makeHarness({
+        probeUsage: Ref.update(usageCalls, (count) => count + 1).pipe(Effect.as(limits)),
+      });
+      yield* harness.initialize;
+
+      // Health checks alone never invoke the CLI usage probe.
+      expect(yield* Ref.get(usageCalls)).toBe(0);
+      yield* harness.provider.snapshot.refresh;
+      expect(yield* Ref.get(usageCalls)).toBe(0);
+
+      // Explicit refreshUsage reads and publishes limits.
+      const published = yield* Ref.make<ReadonlyArray<ServerProvider>>([]);
+      yield* harness.provider.snapshot.streamChanges.pipe(
+        Stream.runForEach((snapshot) => Ref.update(published, (all) => [...all, snapshot])),
+        Effect.forkChild,
+      );
+      yield* Effect.yieldNow;
+      yield* harness.provider.snapshot.refreshUsage!;
+      yield* Effect.yieldNow;
+      expect((yield* Ref.get(published)).at(-1)?.usageLimits).toEqual(limits);
+      expect((yield* harness.provider.snapshot.getSnapshot).usageLimits).toEqual(limits);
+      expect(yield* Ref.get(usageCalls)).toBe(1);
+
+      // Once limits are populated, starting a session does not trigger another CLI probe.
+      yield* harness.provider.onSessionStarted(started);
+      yield* Effect.yieldNow;
+      expect(yield* Ref.get(usageCalls)).toBe(1);
+    }),
+  );
+
+  it.effect("interrupts an in-flight usage read and clears limits on sign-out", () =>
+    Effect.gen(function* () {
+      const entered = yield* Deferred.make<void>();
+      const interrupted = yield* Deferred.make<void>();
+      const cleared = yield* Ref.make(0);
+      const limits: ServerProviderUsageLimits = {
+        checkedAt: "2026-11-30T10:00:00.000Z",
+        windows: [{ id: "gemini-5h", label: "Gemini · 5-hour", kind: "session", usedPercent: 10 }],
+      };
+      const harness = yield* makeHarness({
+        probeUsage: Deferred.succeed(entered, undefined).pipe(
+          Effect.andThen(Effect.never),
+          Effect.onInterrupt(() => Deferred.succeed(interrupted, undefined)),
+          Effect.as(limits),
+        ),
+        clearUsage: Ref.update(cleared, (count) => count + 1),
+      });
+      yield* harness.initialize;
+
+      const refresh = yield* harness.provider.snapshot.refreshUsage!.pipe(Effect.forkChild);
+      yield* Deferred.await(entered);
+
+      yield* harness.provider.onSignedOut;
+      yield* Deferred.await(interrupted);
+      yield* Fiber.join(refresh);
+
+      expect(yield* Ref.get(cleared)).toBe(1);
+      expect((yield* harness.provider.snapshot.getSnapshot).usageLimits).toBeUndefined();
     }),
   );
 });
