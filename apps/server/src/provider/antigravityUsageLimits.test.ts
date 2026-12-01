@@ -1,3 +1,4 @@
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -96,7 +97,11 @@ const makeFakeHandle = (stdout: string, stderr: string, exitCode: number) =>
 const envString = (value: unknown): string | undefined =>
   typeof value === "string" ? value : undefined;
 
-const layerTest = Layer.mergeAll(NodeServices.layer, Layer.succeed(HostProcess.Platform, "linux"));
+const layerTest = Layer.mergeAll(
+  NodeServices.layer,
+  NodeCrypto.layer,
+  Layer.succeed(HostProcess.Platform, "linux"),
+);
 
 describe("antigravityUsageLimits (CLI)", () => {
   it("parses version strings from agy --version", () => {
@@ -363,6 +368,48 @@ describe("antigravityUsageLimits (CLI)", () => {
         expect(firstCall?.stagedToken).toBe('{"token":"ok"}');
         expect(firstCall?.disableAutoUpdate).toBe("true");
         expect(firstCall?.sshConnection).toBeTruthy();
+        expect(first.credentialFingerprint).toBeUndefined();
       }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.effect("derives a stable credentialFingerprint from id_token_email across environments", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const spawner = ChildProcessSpawner.make(() =>
+        Effect.succeed(makeFakeHandle(sampleUsageJson, "", 0)),
+      );
+
+      const makeProfileProbe = (email: string) =>
+        Effect.gen(function* () {
+          const profileDirectory = yield* fs.makeTempDirectoryScoped({
+            prefix: "t3-agy-usage-fp-",
+          });
+          const acpDir = path.join(profileDirectory, "antigravity-acp");
+          yield* fs.makeDirectory(acpDir, { recursive: true });
+          yield* fs.writeFileString(
+            path.join(acpDir, "antigravity-oauth-token"),
+            JSON.stringify({ id_token_email: email, token: { access_token: "unused" } }),
+          );
+          return yield* makeAntigravityUsageProbe({
+            profileDirectory,
+            authMethod: "oauth-personal",
+            acquireExecutable: Effect.succeed({
+              executablePath: "/fake/agy",
+              source: "managed",
+              version: "1.5.15",
+              managedVersionDirectory: null,
+            }),
+          }).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner));
+        });
+
+      const first = yield* (yield* makeProfileProbe("User@Example.com")).probe;
+      const second = yield* (yield* makeProfileProbe("  user@example.com  ")).probe;
+      const other = yield* (yield* makeProfileProbe("other@example.com")).probe;
+
+      expect(first.credentialFingerprint).toMatch(/^[a-f0-9]{64}$/);
+      expect(second.credentialFingerprint).toBe(first.credentialFingerprint);
+      expect(other.credentialFingerprint).not.toBe(first.credentialFingerprint);
+    }).pipe(Effect.provide(layerTest)),
   );
 });

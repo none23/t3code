@@ -1,4 +1,8 @@
-import type { AntigravitySettings, ServerProviderUsageWindow } from "@t3tools/contracts";
+import type {
+  AntigravitySettings,
+  ServerProviderUsageLimits,
+  ServerProviderUsageWindow,
+} from "@t3tools/contracts";
 import { collectUint8StreamText } from "@t3tools/provider-core/server/collectStreamText";
 import {
   makeUnavailableUsageLimits,
@@ -7,8 +11,10 @@ import {
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { compareSemverVersions } from "@t3tools/shared/semver";
 import * as Clock from "effect/Clock";
+import * as Digest from "effect/crypto/Digest";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Hex from "effect/encoding/Hex";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
@@ -89,6 +95,11 @@ const CliUsageEnvelope = Schema.Struct({
 });
 
 const decodeCliUsageEnvelope = Schema.decodeUnknownEffect(Schema.fromJsonString(CliUsageEnvelope));
+
+const TokenIdentity = Schema.Struct({
+  id_token_email: Schema.optional(Schema.String),
+});
+const decodeTokenIdentity = Schema.decodeUnknownEffect(Schema.fromJsonString(TokenIdentity));
 
 export function parseAntigravityCliVersion(output: string): string | undefined {
   const match = /(?:^|[^\d.])v?(\d+\.\d+\.\d+)/.exec(output.trim());
@@ -279,6 +290,7 @@ export const makeAntigravityUsageProbe = Effect.fn("makeAntigravityUsageProbe")(
 }) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
+  const digest = yield* Digest.Digest;
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const platform = yield* HostProcess.Platform;
   const baseEnv = input.baseEnv ?? process.env;
@@ -286,12 +298,25 @@ export const makeAntigravityUsageProbe = Effect.fn("makeAntigravityUsageProbe")(
   const tokenPath = path.join(acpDirectory, "antigravity-oauth-token");
   const settingsPath = path.join(acpDirectory, "settings.json");
 
+  const readCredentialFingerprint = Effect.fnUntraced(function* () {
+    const raw = yield* fs.readFileString(tokenPath).pipe(Effect.orElseSucceed(() => undefined));
+    if (raw === undefined) return undefined;
+    const identity = yield* decodeTokenIdentity(raw).pipe(Effect.orElseSucceed(() => undefined));
+    const email = identity?.id_token_email?.trim().toLowerCase();
+    if (!email) return undefined;
+    const hash = yield* digest.digest(
+      Digest.sha256,
+      new TextEncoder().encode(`google-email\0${email}`),
+    );
+    return Hex.encode(hash);
+  });
+
   let generation = 0;
   let cached:
     | {
         readonly generation: number;
         readonly readAt: number;
-        readonly limits: ReturnType<typeof makeUsageLimits>;
+        readonly limits: ServerProviderUsageLimits;
       }
     | undefined;
 
@@ -424,7 +449,11 @@ export const makeAntigravityUsageProbe = Effect.fn("makeAntigravityUsageProbe")(
           });
         }
 
-        const limits = makeUsageLimits({ checkedAt, windows });
+        const credentialFingerprint = yield* readCredentialFingerprint();
+        const limits: ServerProviderUsageLimits = {
+          ...makeUsageLimits({ checkedAt, windows }),
+          ...(credentialFingerprint ? { credentialFingerprint } : {}),
+        };
         if (generation === startedGeneration) {
           cached = {
             generation: startedGeneration,
